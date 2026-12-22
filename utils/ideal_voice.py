@@ -3,15 +3,14 @@ import math
 import shutil
 import subprocess
 import tempfile
-from importlib import import_module
 from pathlib import Path
 import numpy as np
 import soundfile as sf
-from utils.vid2wav import convert_media_to_wav
+from utils.uvr_mdx import run_target_uvr
+from utils.vid2wav import find_ffmpeg
 
-run_target_uvr = import_module("utils.uvr-mdx").run_target_uvr
-
-MAX_TARGET_SECONDS = 25.0
+# Seed-VC fits target + song in one 30 s window, so a longer target means many more passes per song.
+MAX_TARGET_SECONDS = 10.0
 MIN_TARGET_SECONDS = 1.0
 TRIM_SILENCE_DBFS = -60.0
 TRIM_WINDOW_SECONDS = 0.05
@@ -33,9 +32,9 @@ def _temp_dir(prefix):
     return path
 
 def _ffmpeg():
-    path = shutil.which("ffmpeg")
+    path = find_ffmpeg()
     if not path:
-        raise RuntimeError("FFmpeg was not found on PATH.")
+        raise RuntimeError("FFmpeg was not found beside app.py or on PATH.")
     return path
 
 def _run(command, timeout=180):
@@ -51,7 +50,6 @@ def _run(command, timeout=180):
 def _trim_silence_edges(input_path, output_path):
     with sf.SoundFile(input_path) as audio:
         sample_rate = audio.samplerate
-        channels = audio.channels
         data = audio.read(dtype="float32", always_2d=True)
     if data.size == 0:
         raise RuntimeError("UVR vocal contains no samples.")
@@ -107,38 +105,18 @@ def prepare_seed_vc_target(path, max_seconds=MAX_TARGET_SECONDS, min_seconds=MIN
     work_dir = _temp_dir("seedvc_target_")
     inputs_dir = work_dir / "inputs"
     target_vocal_dir = work_dir / "target_vocal"
-    preview_path = work_dir / "original_preview.wav"
     prepared_path = work_dir / "seedvc_ready.wav"
     inputs_dir.mkdir()
     target_vocal_dir.mkdir()
-    convert_media_to_wav(source, preview_path, ffmpeg_path=ffmpeg_path, channels=2, sample_rate=44100, label="original_preview")
     target_vocal_path = Path(run_target_uvr(source, ffmpeg_path, inputs_dir, target_vocal_dir, log=log))
     if not target_vocal_path.exists():
         raise RuntimeError(f"UVR target vocal was not found: {target_vocal_path}")
-    source_info = _analyze(target_vocal_path)
-    issues = []
-    if source_info["duration"] < min_seconds:
-        issues.append("shorter than 1 second")
-    if source_info["duration"] > max_seconds:
-        issues.append("longer than 25 seconds")
-    if source_info["channels"] != 1:
-        issues.append(f"{source_info['channels']} channels")
-    if source_info["peak_dbfs"] <= -45.0:
-        issues.append("too quiet")
-    if source_info["silence_ratio"] >= 0.85:
-        issues.append("mostly silent")
     _prepare_seed_vc(target_vocal_path, prepared_path)
     prepared_info = _analyze(prepared_path)
-    trimmed_silence = prepared_info["duration"] < min(source_info["duration"], max_seconds) - 0.05
-    changes = list(issues)
-    if trimmed_silence:
-        changes.append("trimmed leading/trailing silence")
-    converted = bool(changes)
-    message = "UVR vocal extracted and automatically prepared: " + ", ".join(changes) + "." if changes else "UVR vocal passed the technical checks and was packaged as a Seed-VC-ready WAV."
     if prepared_info["duration"] < min_seconds:
         raise RuntimeError(f"Prepared target vocal is shorter than {min_seconds:.0f} second.")
     if prepared_info["duration"] > max_seconds:
-        raise RuntimeError("Prepared target vocal is longer than 25 seconds.")
+        raise RuntimeError(f"Prepared target vocal is longer than {max_seconds:.0f} seconds.")
     if prepared_info["channels"] != 1:
         raise RuntimeError("Prepared target vocal is not mono.")
-    return {"valid": True, "converted": converted, "trimmed_silence": trimmed_silence, "message": message, "original_path": str(source), "original_preview_path": str(preview_path), "vocal_path": str(target_vocal_path), "prepared_path": str(prepared_path), "prepared_bytes": prepared_path.read_bytes(), "duration": prepared_info["duration"], "sample_rate": prepared_info["sample_rate"], "channels": prepared_info["channels"], "peak_dbfs": prepared_info["peak_dbfs"], "rms_dbfs": prepared_info["rms_dbfs"], "silence_ratio": prepared_info["silence_ratio"], "issues": issues}
+    return {"original_path": str(source), "vocal_path": str(target_vocal_path), "prepared_path": str(prepared_path), **prepared_info}

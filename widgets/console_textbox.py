@@ -1,5 +1,3 @@
-import sys
-
 import customtkinter as ctk
 
 class ConsoleTextBox(ctk.CTkTextbox):
@@ -93,6 +91,3 @@ class ConsoleRedirect:
             return self.original.isatty()
         except Exception:
             return False
-
-def create_redirects(console):
-    return ConsoleRedirect(console, original=sys.stdout, show_in_console=True), ConsoleRedirect(console, original=sys.stderr, show_in_console=False)

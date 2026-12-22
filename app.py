@@ -1,54 +1,43 @@
-import modules.offline as offline
+import utils.offline as offline
 import os
 import sys
 import gc
 import shutil
-import tempfile
 import threading
 import subprocess
 import time
 import atexit
 import importlib.metadata
-import importlib.util
 from pathlib import Path
 from tkinter import filedialog
 
 import customtkinter as ctk
 import soundfile as sf
 import torch
+from dotenv import load_dotenv
 from widgets.console_textbox import ConsoleRedirect, ConsoleTextBox
 from widgets.ctk_theme import configure_ctk_theme
 from widgets.lyrics import LyricsOverlay
 from widgets.spectrum import SpectrumWidget
-from utils.ideal_voice import prepare_seed_vc_target
-from utils.config_manager import ConfigManager
+from utils import seed_vc, uvr_mdx
+from utils.ideal_voice import TEMP_ROOT, prepare_seed_vc_target
+from utils.seed_vc import DIFFUSION_STEP_OPTIONS, MAX_SEMITONE, MIN_SEMITONE
 from utils.userprofile import display_user_path, display_user_paths
-
-uvr_spec = importlib.util.spec_from_file_location("uvr_mdx", Path(__file__).resolve().parent / "utils" / "uvr-mdx.py")
-uvr_mdx = importlib.util.module_from_spec(uvr_spec)
-uvr_spec.loader.exec_module(uvr_mdx)
-seed_spec = importlib.util.spec_from_file_location("seed_vc", Path(__file__).resolve().parent / "utils" / "seed-vc.py")
-seed_vc = importlib.util.module_from_spec(seed_spec)
-seed_spec.loader.exec_module(seed_vc)
+from utils.vid2wav import ALL_EXTENSIONS, convert_media_to_wav
 
 BASE_DIR = Path(__file__).resolve().parent
-ConfigManager.load_env(BASE_DIR)
+load_dotenv(BASE_DIR / ".env", override=True)
 configure_ctk_theme()
 FFMPEG = BASE_DIR / "ffmpeg.exe"
-TEMP_ROOT = Path(tempfile.gettempdir()) / "voicemdx_temp"
-AUDIO_EXTENSIONS = [".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".aiff", ".aif", ".caf"]
-VIDEO_EXTENSIONS = [".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".wmv", ".m4v", ".mpeg", ".mpg", ".ts", ".mts", ".m2ts"]
-ALL_EXTENSIONS = AUDIO_EXTENSIONS + VIDEO_EXTENSIONS
 MODES = ["Vocalize", "Speech"]
-DIFFUSION_STEP_OPTIONS = {"Low": 25, "Recommended": 50, "High": 75, "Extreme": 100}
 FOLLOW_PITCH_OPTIONS = ["Target Voice Pitch", "Source Voice Pitch"]
 SAFE_PADDING = 90
 CARD_GAP = 16
 SOURCE_TARGET_HEIGHT = 118
 PROCESS_CARD_HEIGHT = 238
 OUTPUT_CARD_HEIGHT = 250
-MIN_SEMITONE = -72
-MAX_SEMITONE = 72
+# kind: (script, short label, window title, source name)
+CHILD_TOOLS = {"mic": ("mic_record.py", "Mic recorder", "Microphone Recorder", "Microphone"), "tts": ("tts_editor.py", "TTS editor", "TTS Editor", "TTS")}
 
 def version(package):
     try:
@@ -79,14 +68,11 @@ class App(ctk.CTk):
         self.semitone_var = ctk.IntVar(value=0)
         self.source_path = self.target_path = self.output_path = None
         self.has_background = True
-        self.target_wav = self.seed_source_wav = None
+        self.seed_source_wav = None
         self.uvr_vocal_path = self.inst_path = self.target_vocal_path = None
         self.converted_path = None
-        self.src_prev_wav = self.tgt_prev_wav = None
-        self.tts_process = None
-        self.tts_output_path = None
-        self.mic_process = None
-        self.mic_output_path = None
+        self.src_prev_wav = None
+        self.child_processes = {}
         self.preview_process = self.preview_kind = None
         self.preview_path = None
         self.preview_job = None
@@ -153,7 +139,7 @@ class App(ctk.CTk):
         self.lyrics = LyricsOverlay(self, self.spectrum, on_error=lambda message: self.log(message, color="orange"))
         self.generate_button = ctk.CTkButton(bottom, text="Generate Converted Vocal + Mix", command=self.gen_thread, height=52, font=ctk.CTkFont(size=16, weight="bold"))
         self.generate_button.grid(row=0, column=0, padx=(12, 8), pady=12, sticky="ew")
-        self.bottom_prev = ctk.CTkButton(bottom, text="▶", command=self.toggle_out_prev, width=52, height=52, font=ctk.CTkFont(size=18), state="disabled")
+        self.bottom_prev = ctk.CTkButton(bottom, text="▶", command=lambda: self.toggle_prev("output"), width=52, height=52, font=ctk.CTkFont(size=18), state="disabled")
         self.bottom_prev.grid(row=0, column=1, padx=4, pady=12)
         self.bottom_loop = ctk.CTkButton(bottom, text="⟲", command=self.toggle_out_loop, width=52, height=52, font=ctk.CTkFont(size=18))
         self.bottom_loop.grid(row=0, column=2, padx=4, pady=12)
@@ -183,9 +169,9 @@ class App(ctk.CTk):
         preview.grid(row=0, column=1, padx=(6, 0))
         ctk.CTkLabel(card, text=subtitle, text_color="gray70", anchor="w").grid(row=1, column=0, columnspan=2, padx=16, pady=(0, 10), sticky="w")
         if kind == "source":
-            mic_button = ctk.CTkButton(card, text="🎙️", command=self.open_mic, width=56, height=34)
+            mic_button = ctk.CTkButton(card, text="🎙️", command=lambda: self.open_child("mic"), width=56, height=34)
             mic_button.grid(row=1, column=2, padx=(8, 6), pady=(0, 10), sticky="e")
-            tts_button = ctk.CTkButton(card, text=" 🗣️ TTS", command=self.open_tts, width=120, height=34)
+            tts_button = ctk.CTkButton(card, text=" 🗣️ TTS", command=lambda: self.open_child("tts"), width=120, height=34)
             tts_button.grid(row=1, column=3, padx=(0, 16), pady=(0, 10), sticky="e")
         return {"frame": card, "name": name, "preview": preview}
 
@@ -195,25 +181,30 @@ class App(ctk.CTk):
         card.grid_propagate(False)
         card.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(card, text="📌 Source Separation", font=ctk.CTkFont(size=18, weight="bold")).grid(row=0, column=0, padx=(16, 10), pady=(15, 12), sticky="w")
-        ctk.CTkLabel(card, text="Inst / BG", font=ctk.CTkFont(size=14, weight="bold")).grid(row=1, column=0, padx=16, pady=12, sticky="w")
-        self.inst_name = ctk.CTkLabel(card, text="Not separated yet", anchor="w", text_color="gray60")
-        self.inst_name.grid(row=1, column=1, padx=12, pady=12, sticky="ew")
-        self.inst_actions = ctk.CTkFrame(card, fg_color="transparent", border_width=0, corner_radius=0)
-        self.inst_actions.grid(row=1, column=2, columnspan=2, padx=(0, 16), pady=12, sticky="e")
-        self.inst_prev = ctk.CTkButton(self.inst_actions, text="▶", command=self.toggle_inst_prev, width=46, height=36, font=ctk.CTkFont(size=18), state="disabled")
-        self.inst_prev.grid(row=0, column=0, padx=(0, 4))
-        self.inst_dl = ctk.CTkButton(self.inst_actions, text="⬇", command=self.dl_inst, width=46, height=36, font=ctk.CTkFont(size=18), state="disabled")
-        self.inst_dl.grid(row=0, column=1, padx=(4, 0))
-        ctk.CTkLabel(card, text="Vocal", font=ctk.CTkFont(size=14, weight="bold")).grid(row=2, column=0, padx=16, pady=(12, 15), sticky="w")
-        self.vocal_name = ctk.CTkLabel(card, text="Not separated yet", anchor="w", text_color="gray60")
-        self.vocal_name.grid(row=2, column=1, padx=12, pady=(12, 15), sticky="ew")
-        self.vocal_actions = ctk.CTkFrame(card, fg_color="transparent", border_width=0, corner_radius=0)
-        self.vocal_actions.grid(row=2, column=2, columnspan=2, padx=(0, 16), pady=(12, 15), sticky="e")
-        self.vocal_prev = ctk.CTkButton(self.vocal_actions, text="▶", command=self.toggle_vocal_prev, width=46, height=36, font=ctk.CTkFont(size=18), state="disabled")
-        self.vocal_prev.grid(row=0, column=0, padx=(0, 4))
-        self.vocal_dl = ctk.CTkButton(self.vocal_actions, text="⬇", command=self.dl_vocal, width=46, height=36, font=ctk.CTkFont(size=18), state="disabled")
-        self.vocal_dl.grid(row=0, column=1, padx=(4, 0))
+        self.inst_name, self.inst_prev, self.inst_dl = self.stem_row(card, 1, "Inst / BG", 12, "instrumental", lambda: self.dl_audio(self.inst_path, "Save instrumental WAV"))
+        self.vocal_name, self.vocal_prev, self.vocal_dl = self.stem_row(card, 2, "Vocal", (12, 15), "vocal", lambda: self.dl_audio(self.uvr_vocal_path, "Save vocal WAV"))
         return card
+
+    def stem_row(self, card, row, title, pady, kind, download):
+        ctk.CTkLabel(card, text=title, font=ctk.CTkFont(size=14, weight="bold")).grid(row=row, column=0, padx=16, pady=pady, sticky="w")
+        name = ctk.CTkLabel(card, text="Not separated yet", anchor="w", text_color="gray60")
+        name.grid(row=row, column=1, padx=12, pady=pady, sticky="ew")
+        actions = ctk.CTkFrame(card, fg_color="transparent", border_width=0, corner_radius=0)
+        actions.grid(row=row, column=2, columnspan=2, padx=(0, 16), pady=pady, sticky="e")
+        preview = ctk.CTkButton(actions, text="▶", command=lambda: self.toggle_prev(kind), width=46, height=36, font=ctk.CTkFont(size=18), state="disabled")
+        preview.grid(row=0, column=0, padx=(0, 4))
+        download_button = ctk.CTkButton(actions, text="⬇", command=download, width=46, height=36, font=ctk.CTkFont(size=18), state="disabled")
+        download_button.grid(row=0, column=1, padx=(4, 0))
+        return name, preview, download_button
+
+    def option_frame(self, card, row, column, padx, title, variable, values, command, width):
+        frame = ctk.CTkFrame(card)
+        frame.grid(row=row, column=column, padx=padx, pady=6, sticky="ew")
+        frame.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(frame, text=title, font=ctk.CTkFont(size=13, weight="bold")).grid(row=0, column=0, padx=(10, 6), pady=8, sticky="w")
+        menu = ctk.CTkOptionMenu(frame, variable=variable, values=values, command=command, width=width, height=34)
+        menu.grid(row=0, column=1, padx=(4, 10), pady=6, sticky="e")
+        return menu
 
     def settings_ui(self, parent, row, column):
         card = ctk.CTkFrame(parent, width=self.card_width, height=PROCESS_CARD_HEIGHT, corner_radius=12)
@@ -222,24 +213,9 @@ class App(ctk.CTk):
         card.grid_columnconfigure(0, weight=1)
         card.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(card, text="⚙️ Voice Settings", font=ctk.CTkFont(size=16, weight="bold")).grid(row=0, column=0, columnspan=2, padx=16, pady=(14, 7), sticky="w")
-        quality_frame = ctk.CTkFrame(card)
-        quality_frame.grid(row=1, column=0, padx=(16, 7), pady=6, sticky="ew")
-        quality_frame.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(quality_frame, text="VOICE QUALITY", font=ctk.CTkFont(size=13, weight="bold")).grid(row=0, column=0, padx=(10, 6), pady=8, sticky="w")
-        self.steps_menu = ctk.CTkOptionMenu(quality_frame, variable=self.steps_choice_var, values=list(DIFFUSION_STEP_OPTIONS.keys()), command=self.steps_changed, width=150, height=34)
-        self.steps_menu.grid(row=0, column=1, padx=(4, 10), pady=6, sticky="e")
-        follow_frame = ctk.CTkFrame(card)
-        follow_frame.grid(row=1, column=1, padx=(7, 16), pady=6, sticky="ew")
-        follow_frame.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(follow_frame, text="FOLLOW PITCH VOICE", font=ctk.CTkFont(size=13, weight="bold")).grid(row=0, column=0, padx=(10, 6), pady=8, sticky="w")
-        self.follow_pitch_menu = ctk.CTkOptionMenu(follow_frame, variable=self.follow_pitch_var, values=FOLLOW_PITCH_OPTIONS, command=self.follow_pitch_changed, width=175, height=34)
-        self.follow_pitch_menu.grid(row=0, column=1, padx=(4, 10), pady=6, sticky="e")
-        mode_frame = ctk.CTkFrame(card)
-        mode_frame.grid(row=2, column=0, padx=(16, 7), pady=6, sticky="ew")
-        mode_frame.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(mode_frame, text="VOICE MODE", font=ctk.CTkFont(size=13, weight="bold")).grid(row=0, column=0, padx=(10, 6), pady=8, sticky="w")
-        self.mode_menu = ctk.CTkOptionMenu(mode_frame, variable=self.mode_var, values=MODES, command=self.mode_changed, width=150, height=34)
-        self.mode_menu.grid(row=0, column=1, padx=(4, 10), pady=6, sticky="e")
+        self.steps_menu = self.option_frame(card, 1, 0, (16, 7), "VOICE QUALITY", self.steps_choice_var, list(DIFFUSION_STEP_OPTIONS.keys()), lambda _: self.upd_config(), 150)
+        self.follow_pitch_menu = self.option_frame(card, 1, 1, (7, 16), "FOLLOW PITCH VOICE", self.follow_pitch_var, FOLLOW_PITCH_OPTIONS, lambda _: self.upd_config(), 175)
+        self.mode_menu = self.option_frame(card, 2, 0, (16, 7), "VOICE MODE", self.mode_var, MODES, self.mode_changed, 150)
         pitch_frame = ctk.CTkFrame(card)
         pitch_frame.grid(row=2, column=1, padx=(7, 16), pady=6, sticky="ew")
         pitch_frame.grid_columnconfigure(0, weight=1)
@@ -265,35 +241,25 @@ class App(ctk.CTk):
         ctk.CTkLabel(card, text="Normalized Instrumental + converted target vocal", text_color="gray70").grid(row=1, column=0, padx=16, pady=(0, 13), sticky="w")
         self.output_name = ctk.CTkLabel(card, text="Show after generate output", anchor="w", width=250, text_color="orange")
         self.output_name.grid(row=0, column=1, rowspan=2, padx=12, pady=12, sticky="ew")
-        self.out_prev = ctk.CTkButton(card, text="▶", command=self.toggle_out_prev, width=46, height=38, font=ctk.CTkFont(size=18), state="disabled")
+        self.out_prev = ctk.CTkButton(card, text="▶", command=lambda: self.toggle_prev("output"), width=46, height=38, font=ctk.CTkFont(size=18), state="disabled")
         self.out_prev.grid(row=0, column=2, rowspan=2, padx=4, pady=12)
         self.out_dl = ctk.CTkButton(card, text="⬇", command=self.dl_output, width=46, height=38, font=ctk.CTkFont(size=18), state="disabled")
         self.out_dl.grid(row=0, column=3, rowspan=2, padx=(4, 16), pady=12)
         ctk.CTkLabel(card, text="Converted Vocal Only", font=ctk.CTkFont(size=14, weight="bold")).grid(row=2, column=0, padx=16, pady=(4, 14), sticky="w")
         self.converted_name = ctk.CTkLabel(card, text="Show after generate output", anchor="w", width=250, text_color="orange")
         self.converted_name.grid(row=2, column=1, padx=12, pady=(4, 14), sticky="ew")
-        self.conv_prev = ctk.CTkButton(card, text="▶", command=self.toggle_conv_prev, width=46, height=38, font=ctk.CTkFont(size=18), state="disabled")
+        self.conv_prev = ctk.CTkButton(card, text="▶", command=lambda: self.toggle_prev("converted_vocal"), width=46, height=38, font=ctk.CTkFont(size=18), state="disabled")
         self.conv_prev.grid(row=2, column=2, padx=4, pady=(4, 14))
-        self.conv_dl = ctk.CTkButton(card, text="⬇", command=self.dl_conv, width=46, height=38, font=ctk.CTkFont(size=18), state="disabled")
+        self.conv_dl = ctk.CTkButton(card, text="⬇", command=lambda: self.dl_audio(self.converted_path, "Save converted vocal WAV"), width=46, height=38, font=ctk.CTkFont(size=18), state="disabled")
         self.conv_dl.grid(row=2, column=3, padx=(4, 16), pady=(4, 14))
         return card
 
     def mode_changed(self, choice):
-        self.mode_var.set(choice)
         print(f"Mode selected: {choice}")
         self.upd_config()
 
-    def steps_changed(self, choice):
-        self.upd_config()
-
-    def follow_pitch_changed(self, choice):
-        self.follow_pitch_var.set(choice)
-        self.upd_config()
-
     def adjust_semitone(self, delta):
-        value = max(MIN_SEMITONE, min(MAX_SEMITONE, int(self.semitone_var.get()) + int(delta)))
-        self.semitone_var.set(value)
-        self.upd_semitone(value)
+        self.upd_semitone(int(self.semitone_var.get()) + int(delta))
         self.upd_config()
 
     def upd_semitone(self, value=None):
@@ -315,80 +281,41 @@ class App(ctk.CTk):
         patterns = " ".join(f"*{ext}" for ext in ALL_EXTENSIONS)
         return filedialog.askopenfilename(title=title, filetypes=[("Audio and Video", patterns), ("All Files", "*.*")])
 
-    def open_mic(self):
+    def open_child(self, kind):
         if self.generating or self.separating or self.target_loading:
             return
-        recorder_path = BASE_DIR / "mic_record.py"
-        if not recorder_path.exists():
-            print(f"Mic recorder not found: {display_user_path(recorder_path)}")
-            print("Status: Mic recorder not found")
+        script, label, window, _ = CHILD_TOOLS[kind]
+        script_path = BASE_DIR / script
+        if not script_path.exists():
+            print(f"{label} not found: {display_user_path(script_path)}")
+            print(f"Status: {label} not found")
             return
-        output_path = self.inputs_dir / "mic_source.wav"
+        output_path = self.inputs_dir / f"{kind}_source.wav"
         try:
             if output_path.exists():
                 output_path.unlink()
         except Exception:
             pass
         try:
-            self.mic_process = subprocess.Popen([sys.executable, str(recorder_path), "--apply-on-source", str(output_path)], cwd=str(BASE_DIR))
-            self.mic_output_path = output_path
-            print("Opening Microphone Recorder...")
-            self.after(250, self.check_mic)
+            process = subprocess.Popen([sys.executable, str(script_path), "--apply-on-source", str(output_path)], cwd=str(BASE_DIR))
+            self.child_processes[kind] = (process, output_path)
+            print(f"Opening {window}...")
+            self.after(250, lambda: self.check_child(kind))
         except Exception as exc:
-            self.mic_process = None
-            self.mic_output_path = None
-            print(f"Mic recorder error: {type(exc).__name__}: {exc}")
-            print("Status: Unable to open Microphone Recorder")
+            self.child_processes.pop(kind, None)
+            print(f"{label} error: {type(exc).__name__}: {exc}")
+            print(f"Status: Unable to open {window}")
 
-    def open_tts(self):
-        if self.generating or self.separating or self.target_loading:
+    def check_child(self, kind):
+        process, output_path = self.child_processes.get(kind, (None, None))
+        if output_path and output_path.exists() and output_path.stat().st_size > 0:
+            self.child_processes.pop(kind, None)
+            self.apply_source_file(output_path, CHILD_TOOLS[kind][3])
             return
-        editor_path = BASE_DIR / "tts_editor.py"
-        if not editor_path.exists():
-            print(f"TTS editor not found: {display_user_path(editor_path)}")
-            print("Status: TTS editor not found")
+        if process is not None and process.poll() is None:
+            self.after(250, lambda: self.check_child(kind))
             return
-        output_path = self.inputs_dir / "tts_source.wav"
-        try:
-            if output_path.exists():
-                output_path.unlink()
-        except Exception:
-            pass
-        command = [sys.executable, str(editor_path), "--apply-on-source", str(output_path)]
-        try:
-            self.tts_process = subprocess.Popen(command, cwd=str(BASE_DIR))
-            self.tts_output_path = output_path
-            print("Opening TTS Editor...")
-            self.after(250, self.check_tts)
-        except Exception as exc:
-            self.tts_process = None
-            self.tts_output_path = None
-            print(f"TTS editor error: {type(exc).__name__}: {exc}")
-            print("Status: Unable to open TTS Editor")
-
-    def check_mic(self):
-        if self.mic_output_path and self.mic_output_path.exists() and self.mic_output_path.stat().st_size > 0:
-            self.apply_source_file(self.mic_output_path, "Microphone")
-            self.mic_output_path = None
-            self.mic_process = None
-            return
-        if self.mic_process is not None and self.mic_process.poll() is None:
-            self.after(250, self.check_mic)
-            return
-        self.mic_process = None
-        self.mic_output_path = None
-
-    def check_tts(self):
-        if self.tts_output_path and self.tts_output_path.exists() and self.tts_output_path.stat().st_size > 0:
-            self.apply_source_file(self.tts_output_path, "TTS")
-            self.tts_output_path = None
-            self.tts_process = None
-            return
-        if self.tts_process is not None and self.tts_process.poll() is None:
-            self.after(250, self.check_tts)
-            return
-        self.tts_process = None
-        self.tts_output_path = None
+        self.child_processes.pop(kind, None)
 
     def apply_source_file(self, wav_path, source_name):
         path = Path(wav_path)
@@ -427,7 +354,6 @@ class App(ctk.CTk):
         if not path:
             return
         self.stop_prev()
-        self.tgt_prev_wav = None
         self.target_vocal_path = None
         self.target_path = Path(path)
         self.target_card["name"].configure(text=self.target_path.name, text_color="green")
@@ -442,7 +368,7 @@ class App(ctk.CTk):
             self.prepare_target_vocal()
             print("Status: Target voice ready")
         except Exception as exc:
-            self.target_vocal_path = self.target_wav = None
+            self.target_vocal_path = None
             print(f"TARGET ERROR: {type(exc).__name__}: {exc}")
             print("Status: Target preparation failed")
         finally:
@@ -502,7 +428,6 @@ class App(ctk.CTk):
     def prepare_target_vocal(self):
         result = prepare_seed_vc_target(self.target_path, log=self.log)
         self.target_vocal_path = Path(result["prepared_path"])
-        self.target_wav = self.target_vocal_path
         return self.target_vocal_path
 
     def gen_thread(self):
@@ -528,10 +453,10 @@ class App(ctk.CTk):
             self.cleanup_gpu()
             print("Status: Preparing separated source vocal and Inst / BG...")
             self.ensure_source_stems()
-            seed_input = self.uvr_vocal_path
-            print("Status: Cleaning target voice...")
-            self.prepare_target_vocal()
-            self.seed_source_wav = seed_vc.prepare_source(seed_input, self.inputs_dir, self.ffmpeg, log=self.log)
+            if not (self.target_vocal_path and self.target_vocal_path.exists()):
+                print("Status: Cleaning target voice...")
+                self.prepare_target_vocal()
+            self.seed_source_wav = seed_vc.prepare_source(self.uvr_vocal_path, self.inputs_dir, self.ffmpeg, log=self.log)
             cfg = seed_vc.get_config(self.steps_choice_var.get(), self.follow_pitch_var.get(), self.mode_var.get(), self.semitone_var.get())
             print(f"Seed-VC steps: {cfg.steps}")
             print(f"Seed-VC strength: {cfg.cfg:.2f}")
@@ -541,7 +466,8 @@ class App(ctk.CTk):
             print("Status: Running Seed-VC...")
             target_name = self.target_path.stem
             converted_name = f"{self.source_path.stem}-voc_{target_name}.wav"
-            self.converted_path = seed_vc.run(self.seed_source_wav, self.target_wav, self.seed_output_dir, cfg, log=self.log, output_name=converted_name)
+            self.converted_path = seed_vc.run(self.seed_source_wav, self.target_vocal_path, self.seed_output_dir, cfg, log=self.log, output_name=converted_name)
+            seed_vc.match_vocal_volume(self.converted_path, self.uvr_vocal_path, log=self.log)
             print("Status: Mixing final output...")
             self.mix_final()
             self.after(0, lambda: self.output_name.configure(text=self.output_path.name, text_color="green"))
@@ -568,32 +494,22 @@ class App(ctk.CTk):
         self.output_path = self.output_dir / f"{self.source_path.stem} {self.target_path.stem} Cover.wav"
         if not self.has_background:
             shutil.copy2(self.converted_path, self.output_path)
+            seed_vc.prevent_clipping(self.output_path, log=self.log)
             print(f"Final vocal created: {display_user_path(self.output_path)}")
             return
-        filter_complex = chr(59).join(["[0:a]aresample=44100[a0]", "[1:a]aresample=44100[a1]", "[a0][a1]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[out]"])
+        filter_complex = ";".join(["[0:a]aresample=44100[a0]", "[1:a]aresample=44100,pan=stereo|c0=c0|c1=c0[a1]", "[a0][a1]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[out]"])
         command = [self.ffmpeg, "-y", "-i", str(self.inst_path), "-i", str(self.converted_path), "-filter_complex", filter_complex, "-map", "[out]", "-ar", "44100", "-ac", "2", "-c:a", "pcm_f32le", str(self.output_path)]
         completed = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
         if completed.returncode != 0 or not self.output_path.exists():
             self.log_process_output(completed.stdout)
             raise RuntimeError("Final mix failed.")
+        seed_vc.prevent_clipping(self.output_path, log=self.log)
         print(f"Final mix created: {display_user_path(self.output_path)}")
-
-    def toggle_inst_prev(self):
-        self.toggle_prev("instrumental")
-
-    def toggle_vocal_prev(self):
-        self.toggle_prev("vocal")
-
-    def toggle_out_prev(self):
-        self.toggle_prev("output")
 
     def toggle_out_loop(self):
         self.loop_enabled = not self.loop_enabled
         self.bottom_loop.configure(text="⟳" if self.loop_enabled else "⟲")
         print(f"Loop: {'ON' if self.loop_enabled else 'OFF'}")
-
-    def toggle_conv_prev(self):
-        self.toggle_prev("converted_vocal")
 
     def toggle_prev(self, kind):
         if self.generating:
@@ -607,8 +523,7 @@ class App(ctk.CTk):
             return
         if kind == "target":
             if self.target_vocal_path and self.target_vocal_path.exists():
-                self.tgt_prev_wav = self.target_vocal_path
-                self.play_prev(self.tgt_prev_wav, kind)
+                self.play_prev(self.target_vocal_path, kind)
                 return
             if not self.target_path or not self.target_path.exists():
                 print("Preview unavailable: target")
@@ -712,9 +627,9 @@ class App(ctk.CTk):
         if not source_path or not Path(source_path).exists() or not self.ffmpeg:
             return None
         output = self.preview_dir / f"{kind}.wav"
-        command = [self.ffmpeg, "-y", "-i", str(source_path), "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", str(output)]
-        completed = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
-        if completed.returncode != 0 or not output.exists():
+        try:
+            convert_media_to_wav(source_path, output, ffmpeg_path=self.ffmpeg, channels=2, sample_rate=44100, label=kind)
+        except RuntimeError:
             return None
         if kind == "source":
             self.src_prev_wav = output
@@ -754,6 +669,8 @@ class App(ctk.CTk):
         ffmpeg_status = display_user_path(self.ffmpeg) if self.ffmpeg else f"missing: {display_user_path(FFMPEG)}"
         print(f"FFmpeg: {ffmpeg_status}")
         print(f"Seed-VC: {'found' if seed_vc.INFERENCE_SCRIPT.exists() else 'missing'}")
+        roformer = uvr_mdx.roformer_available()
+        print(f"MelBand Roformer: {'found' if roformer else 'missing (using the less accurate MDX models)'}")
         print(f"Inst_HQ_4: {'found' if uvr_mdx.UVR_INSTRUMENT_MODEL.exists() else 'missing'}")
         print(f"Voc_FT: {'found' if uvr_mdx.UVR_VOCAL_MODEL.exists() else 'missing'}")
         print(f"audio-separator: {'available' if uvr_mdx.Separator is not None else 'missing'}")
@@ -783,9 +700,9 @@ class App(ctk.CTk):
             problems.append("Seed-VC missing")
         if uvr_mdx.Separator is None:
             problems.append("audio-separator missing")
-        if not uvr_mdx.UVR_INSTRUMENT_MODEL.exists():
+        if not roformer and not uvr_mdx.UVR_INSTRUMENT_MODEL.exists():
             problems.append("Inst_HQ_4 missing")
-        if not uvr_mdx.UVR_VOCAL_MODEL.exists():
+        if not roformer and not uvr_mdx.UVR_VOCAL_MODEL.exists():
             problems.append("Voc_FT missing")
         print("Status: " + ("Ready" if not problems else " | ".join(problems)))
 
@@ -797,17 +714,14 @@ class App(ctk.CTk):
         self.out_dl.configure(state="disabled")
         self.conv_prev.configure(state="disabled", text="▶")
         self.conv_dl.configure(state="disabled")
-        self.inst_dl.configure(state="disabled")
-        self.vocal_dl.configure(state="disabled")
         self.bottom_prev.configure(state="disabled", text="▶")
         self.bottom_dl.configure(state="disabled")
         self.bottom_loop.configure(state="normal", text="⟳" if self.loop_enabled else "⟲")
 
     def clear_prev_proc(self):
         self.clear_prev_out()
-        self.target_wav = self.seed_source_wav = None
+        self.seed_source_wav = None
         self.uvr_vocal_path = self.inst_path = self.target_vocal_path = None
-        self.tgt_prev_wav = None
         self.inst_name.configure(text="Not separated yet", text_color="gray60")
         self.vocal_name.configure(text="Not separated yet", text_color="gray60")
         self.inst_prev.configure(state="disabled", text="▶")
@@ -825,17 +739,8 @@ class App(ctk.CTk):
             print(f"Saved: {display_user_path(path)}")
             print("Status: WAV saved")
 
-    def dl_inst(self):
-        self.dl_audio(self.inst_path, "Save instrumental WAV")
-
-    def dl_vocal(self):
-        self.dl_audio(self.uvr_vocal_path, "Save vocal WAV")
-
     def dl_output(self):
         self.dl_audio(self.output_path, "Save final mix WAV")
-
-    def dl_conv(self):
-        self.dl_audio(self.converted_path, "Save converted vocal WAV")
 
     def clear_console(self):
         if self.generating or self.separating or self.target_loading:
@@ -857,16 +762,12 @@ class App(ctk.CTk):
         except Exception:
             pass
         self.cleanup_gpu()
-        try:
-            if self.tts_process and self.tts_process.poll() is None:
-                self.tts_process.terminate()
-        except Exception:
-            pass
-        try:
-            if self.mic_process and self.mic_process.poll() is None:
-                self.mic_process.terminate()
-        except Exception:
-            pass
+        for process, _ in list(self.child_processes.values()):
+            try:
+                if process.poll() is None:
+                    process.terminate()
+            except Exception:
+                pass
         try:
             if getattr(self, "console_stdout", None) is sys.stdout:
                 self.console_stdout.flush()
@@ -879,9 +780,6 @@ class App(ctk.CTk):
                 shutil.rmtree(session_dir, ignore_errors=True)
             cleanup_old_sessions(None)
             if TEMP_ROOT.exists():
-                for child in list(TEMP_ROOT.iterdir()):
-                    if child.is_dir() and child.name.startswith("session_"):
-                        shutil.rmtree(child, ignore_errors=True)
                 try:
                     if not any(TEMP_ROOT.iterdir()):
                         TEMP_ROOT.rmdir()
@@ -902,5 +800,5 @@ class App(ctk.CTk):
 
 if __name__ == "__main__":
     app = App()
-    app.iconbitmap("favicon.ico")
+    app.iconbitmap(str(BASE_DIR / "favicon.ico"))
     app.mainloop()

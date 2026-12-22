@@ -1,3 +1,4 @@
+--extra-index-url https://download.pytorch.org/whl/cu128
 accelerate==1.8.1
 audio_separator==0.47.0
 auto_mix_prep==0.2.0
@@ -6,7 +7,6 @@ descript_audio_codec==1.0.0
 edge_tts==7.2.8
 einops==0.8.2
 faster_whisper==1.2.1
-FreeSimpleGUI==5.1.1
 FreeSimpleGUI==5.3.0.post1
 funasr==1.1.5
 huggingface_hub==0.36.2
@@ -33,6 +33,7 @@ Resemblyzer==0.1.4
 scipy==1.18.1
 sounddevice==0.5.0
 soundfile==0.12.1
+torch==2.8.0+cu128
 torchaudio==2.8.0+cu128
 tqdm==4.70.1
 transformers==4.51.0

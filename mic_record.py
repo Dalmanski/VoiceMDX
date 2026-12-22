@@ -1,7 +1,6 @@
 import os
 import sys
 import time
-import tempfile
 import webbrowser
 from datetime import datetime
 from pathlib import Path
@@ -33,7 +32,6 @@ class MicRecorderApp(ctk.CTk):
         self.audio_chunks = []
         self.preview_data = None
         self.preview_samplerate = None
-        self.temp_path = None
         self.recorded_duration = 0.0
         self.record_segment_start = None
         self.volume_level = 0.0
@@ -146,9 +144,7 @@ class MicRecorderApp(ctk.CTk):
             self.devices = {}
             values = []
             if wasapi_hostapi is None:
-                self.device_menu.configure(values=["Windows WASAPI not found"])
-                self.device_menu.set("Windows WASAPI not found")
-                self.status_label.configure(text="Windows WASAPI not found")
+                self.set_device_message("Windows WASAPI not found")
                 return
             for index, device in enumerate(sd.query_devices()):
                 if device["hostapi"] != wasapi_hostapi or device["max_input_channels"] <= 0:
@@ -169,14 +165,15 @@ class MicRecorderApp(ctk.CTk):
                 self.device_menu.set(current if current in values else values[0])
                 self.status_label.configure(text=f"{len(values)} active microphone(s) found")
             else:
-                self.device_menu.configure(values=["No active microphone found"])
-                self.device_menu.set("No active microphone found")
-                self.status_label.configure(text="No active microphone found")
+                self.set_device_message("No active microphone found")
         except Exception as error:
             self.devices = {}
-            self.device_menu.configure(values=["No active microphone found"])
-            self.device_menu.set("No active microphone found")
-            self.status_label.configure(text=f"Microphone scan error: {error}")
+            self.set_device_message("No active microphone found", f"Microphone scan error: {error}")
+
+    def set_device_message(self, message, status=None):
+        self.device_menu.configure(values=[message])
+        self.device_menu.set(message)
+        self.status_label.configure(text=status or message)
 
     def get_selected_device(self):
         return self.devices.get(self.device_menu.get())
@@ -353,12 +350,6 @@ class MicRecorderApp(ctk.CTk):
         self.trim_start = 0.0
         self.trim_end = self.preview_duration
         try:
-            if self.temp_path and os.path.exists(self.temp_path):
-                os.remove(self.temp_path)
-            temp_file = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-            self.temp_path = temp_file.name
-            temp_file.close()
-            sf.write(self.temp_path, self.preview_data, self.preview_samplerate)
             self.preview_timer_label.configure(text=f"00:00 / {self.format_duration(self.preview_duration)}")
             self.preview_button.configure(state="normal", text="►")
             self.restart_button.configure(state="normal")
@@ -404,14 +395,17 @@ class MicRecorderApp(ctk.CTk):
             self.preview_status_label.configure(text="Ready to preview")
             self.status_label.configure(text=f"Playback error: {error}")
 
-    def pause_preview(self):
-        if not self.preview_playing:
-            return
-        self.preview_position = min(self.preview_play_origin + time.monotonic() - self.preview_started_at, self.trim_end)
+    def halt_preview(self):
         self.preview_playing = False
         sd.stop()
         self.cancel_preview_timer()
         self.preview_button.configure(text="►")
+
+    def pause_preview(self):
+        if not self.preview_playing:
+            return
+        self.preview_position = min(self.preview_play_origin + time.monotonic() - self.preview_started_at, self.trim_end)
+        self.halt_preview()
         self.preview_status_label.configure(text="Paused")
         self.status_label.configure(text="Preview paused")
         self.update_playhead()
@@ -420,11 +414,9 @@ class MicRecorderApp(ctk.CTk):
     def restart_preview(self):
         if self.preview_data is None:
             return
-        self.preview_playing = False
-        sd.stop()
-        self.cancel_preview_timer()
+        self.halt_preview()
         self.preview_position = self.trim_start
-        self.preview_button.configure(text="►", state="normal")
+        self.preview_button.configure(state="normal")
         self.preview_status_label.configure(text="Ready to preview")
         self.status_label.configure(text="Preview reset to start")
         self.update_playhead()
@@ -437,10 +429,7 @@ class MicRecorderApp(ctk.CTk):
         self.update_playhead()
         self.update_preview_labels()
         if self.preview_position >= self.trim_end:
-            self.preview_playing = False
-            sd.stop()
-            self.cancel_preview_timer()
-            self.preview_button.configure(text="►")
+            self.halt_preview()
             self.preview_status_label.configure(text="Finished")
             self.status_label.configure(text="Preview finished")
             return
@@ -501,20 +490,14 @@ class MicRecorderApp(ctk.CTk):
         self.drag_target = None
 
     def stop_preview_for_edit(self):
-        self.preview_playing = False
-        sd.stop()
-        self.cancel_preview_timer()
-        self.preview_button.configure(text="►")
+        self.halt_preview()
         self.update_preview_labels()
 
     def seek_preview(self, position):
         if self.preview_data is None:
             return
-        self.preview_playing = False
-        sd.stop()
-        self.cancel_preview_timer()
+        self.halt_preview()
         self.preview_position = min(self.trim_end, max(self.trim_start, position))
-        self.preview_button.configure(text="►")
         self.preview_status_label.configure(text="Ready to preview")
         self.update_playhead()
         self.update_preview_labels()
@@ -570,12 +553,13 @@ class MicRecorderApp(ctk.CTk):
     def update_trim_label(self):
         self.trim_label.configure(text=f"START {self.format_duration(self.trim_start)}    END {self.format_duration(self.trim_end)}")
 
+    def trimmed_audio(self):
+        return self.preview_data[int(self.trim_start * self.preview_samplerate):int(self.trim_end * self.preview_samplerate)]
+
     def save_as_wav(self):
         if self.preview_data is None or self.preview_samplerate is None:
             return
-        start_sample = int(self.trim_start * self.preview_samplerate)
-        end_sample = int(self.trim_end * self.preview_samplerate)
-        trimmed_data = self.preview_data[start_sample:end_sample]
+        trimmed_data = self.trimmed_audio()
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         default_name = f"recording_{timestamp}.wav"
         file_path = filedialog.asksaveasfilename(title="Save Recording", defaultextension=".wav", initialfile=default_name, filetypes=[("WAV Audio", "*.wav")])
@@ -595,11 +579,8 @@ class MicRecorderApp(ctk.CTk):
             self.status_label.configure(text="No source target is configured")
             return
         try:
-            start_sample = int(self.trim_start * self.preview_samplerate)
-            end_sample = int(self.trim_end * self.preview_samplerate)
-            trimmed_data = self.preview_data[start_sample:end_sample]
             self.apply_on_source_path.parent.mkdir(parents=True, exist_ok=True)
-            sf.write(self.apply_on_source_path, trimmed_data, self.preview_samplerate)
+            sf.write(self.apply_on_source_path, self.trimmed_audio(), self.preview_samplerate)
             self.status_label.configure(text=f"Applied: {self.apply_on_source_path.name}")
             self.after(220, self.destroy)
         except Exception as error:
@@ -658,11 +639,6 @@ class MicRecorderApp(ctk.CTk):
         self.cancel_preview_timer()
         sd.stop()
         self.cancel_wo_mic_search()
-        if self.temp_path and os.path.exists(self.temp_path):
-            try:
-                os.remove(self.temp_path)
-            except OSError:
-                pass
         self.destroy()
 
 if __name__ == "__main__":

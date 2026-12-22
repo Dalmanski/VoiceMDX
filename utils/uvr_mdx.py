@@ -28,6 +28,9 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 UVR_MODEL_DIR = BASE_DIR / "UVR_MODELS"
 UVR_INSTRUMENT_MODEL = UVR_MODEL_DIR / "UVR-MDX-NET-Inst_HQ_4.onnx"
 UVR_VOCAL_MODEL = UVR_MODEL_DIR / "UVR-MDX-NET-Voc_FT.onnx"
+# Best vocal model that fits in 4 GB VRAM. One pass gives both stems; the MDX models above are the fallback.
+ROFORMER_MODEL = UVR_MODEL_DIR / "vocals_mel_band_roformer.ckpt"
+ROFORMER_CONFIG = ROFORMER_MODEL.with_suffix(".yaml")
 UVR_BATCH_SIZE = 2
 
 
@@ -37,11 +40,14 @@ class SourceStems:
     instrumental_path: Path | None
     has_background: bool
 
+def roformer_available():
+    return ROFORMER_MODEL.exists() and ROFORMER_CONFIG.exists()
+
 def validate():
     if Separator is None:
         raise RuntimeError(f"audio-separator import failed: {type(AUDIO_SEPARATOR_IMPORT_ERROR).__name__}: {AUDIO_SEPARATOR_IMPORT_ERROR}")
-    if not UVR_VOCAL_MODEL.exists():
-        raise RuntimeError(f"Missing vocal model: {UVR_VOCAL_MODEL}")
+    if not roformer_available() and not UVR_VOCAL_MODEL.exists():
+        raise RuntimeError(f"Missing vocal model: {ROFORMER_MODEL} or {UVR_VOCAL_MODEL}")
 
 def create_separator(output_dir, stem_name, batch_size=UVR_BATCH_SIZE, log=print):
     if ort is None:
@@ -55,6 +61,13 @@ def create_separator(output_dir, stem_name, batch_size=UVR_BATCH_SIZE, log=print
     if provider and provider != ["CUDAExecutionProvider"]:
         raise RuntimeError(f"UVR selected {provider} instead of CUDAExecutionProvider")
     log(f"UVR CUDA: CUDAExecutionProvider | batch={batch_size}")
+    return separator
+
+def create_roformer(output_dir, log=print):
+    # normalization_threshold=1.0 keeps the vocal at its level in the mix, so mix - vocal is the instrumental.
+    separator = Separator(output_dir=str(output_dir), model_file_dir=str(UVR_MODEL_DIR), output_format="WAV", sample_rate=44100, use_soundfile=True, use_autocast=True, normalization_threshold=1.0, output_single_stem="Vocals", mdxc_params={"segment_size": 256, "override_model_segment_size": False, "batch_size": 1, "overlap": 2, "pitch_shift": 0})
+    separator.load_model(model_filename=ROFORMER_MODEL.name)
+    log(f"Roformer device: {separator.torch_device}")
     return separator
 
 def flatten_paths(value):
@@ -73,44 +86,48 @@ def pick_stem_path(paths, name):
     key = name.lower()
     return next((path for path in paths if path.exists() and key in path.stem.lower()), None)
 
+def mono_pair(source, vocal):
+    length = min(len(source), len(vocal))
+    source_mono = source[:length].mean(axis=1)
+    vocal_mono = vocal[:length].mean(axis=1)
+    projection = np.dot(source_mono, vocal_mono) / max(np.dot(vocal_mono, vocal_mono), 1e-12)
+    return source_mono, vocal_mono, vocal_mono * projection
+
+def rms(data):
+    return float(np.sqrt(np.mean(data ** 2)))
+
 def has_background(source_path, vocal_path):
     try:
         source = sf.read(source_path, dtype="float32", always_2d=True, stop=44100 * 30)[0]
         vocal = sf.read(vocal_path, dtype="float32", always_2d=True, stop=44100 * 30)[0]
-        length = min(len(source), len(vocal))
-        source = source[:length].mean(axis=1)
-        vocal = vocal[:length].mean(axis=1)
-        gain = np.dot(source, vocal) / max(np.dot(vocal, vocal), 1e-12)
-        residual = source - vocal * gain
+        source, _, projected_vocal = mono_pair(source, vocal)
+        residual = source - projected_vocal
         ratio = np.sqrt(np.mean(residual ** 2) / max(np.mean(source ** 2), 1e-12))
         return ratio > 0.2
     except Exception:
         return True
+
+def apply_matched_gain(path, stem, sample_rate, reference_rms, stem_rms, reference_label, stem_label, adjustment_label):
+    if reference_rms <= 0 or stem_rms <= 0:
+        return path
+    reference_db = 20 * np.log10(reference_rms)
+    stem_db = 20 * np.log10(stem_rms)
+    gain_db = reference_db - stem_db
+    print(f"{reference_label}: {reference_db:+.2f} dBFS")
+    print(f"{stem_label}: {stem_db:+.2f} dBFS")
+    print(f"{adjustment_label}: {stem_db:+.2f} + ({reference_db:+.2f} - {stem_db:+.2f}) = {reference_db:+.2f} dBFS | gain={gain_db:+.2f} dB")
+    matched = 0.98 * np.tanh(stem * (10 ** (gain_db / 20)) / 0.98)
+    sf.write(path, matched, sample_rate, subtype="PCM_16")
+    print(f"{stem_label} after match: {20 * np.log10(max(np.sqrt(np.mean(matched ** 2)), 1e-12)):+.2f} dBFS")
+    return path
 
 def match_source_volume(source_path, vocal_path):
     source, sample_rate = sf.read(source_path, dtype="float32", always_2d=True)
     vocal, vocal_rate = sf.read(vocal_path, dtype="float32", always_2d=True)
     if sample_rate != vocal_rate or source.size == 0 or vocal.size == 0:
         return vocal_path
-    length = min(len(source), len(vocal))
-    source_mono = source[:length].mean(axis=1)
-    vocal_mono = vocal[:length].mean(axis=1)
-    projection = np.dot(source_mono, vocal_mono) / max(np.dot(vocal_mono, vocal_mono), 1e-12)
-    reference = vocal_mono * projection
-    source_rms = float(np.sqrt(np.mean(reference ** 2)))
-    vocal_rms = float(np.sqrt(np.mean(vocal_mono ** 2)))
-    if source_rms <= 0 or vocal_rms <= 0:
-        return vocal_path
-    source_db = 20 * np.log10(source_rms)
-    separation_db = 20 * np.log10(vocal_rms)
-    gain_db = source_db - separation_db
-    print(f"Source vocal reference volume: {source_db:+.2f} dBFS")
-    print(f"Separated vocal volume: {separation_db:+.2f} dBFS")
-    print(f"Volume adjustment: {separation_db:+.2f} + ({source_db:+.2f} - {separation_db:+.2f}) = {source_db:+.2f} dBFS | gain={gain_db:+.2f} dB")
-    matched = 0.98 * np.tanh(vocal * (10 ** (gain_db / 20)) / 0.98)
-    sf.write(vocal_path, matched, vocal_rate, subtype="PCM_16")
-    print(f"Separated vocal volume after match: {20 * np.log10(max(np.sqrt(np.mean(matched ** 2)), 1e-12)):+.2f} dBFS")
-    return vocal_path
+    _, vocal_mono, reference = mono_pair(source, vocal)
+    return apply_matched_gain(vocal_path, vocal, vocal_rate, rms(reference), rms(vocal_mono), "Source vocal reference volume", "Separated vocal volume", "Volume adjustment")
 
 def match_instrumental_volume(source_path, vocal_path, instrumental_path):
     source, sample_rate = sf.read(source_path, dtype="float32", always_2d=True)
@@ -118,33 +135,48 @@ def match_instrumental_volume(source_path, vocal_path, instrumental_path):
     instrumental, instrumental_rate = sf.read(instrumental_path, dtype="float32", always_2d=True)
     if sample_rate != vocal_rate or sample_rate != instrumental_rate:
         return instrumental_path
-    length = min(len(source), len(vocal))
-    source_mono = source[:length].mean(axis=1)
-    vocal_mono = vocal[:length].mean(axis=1)
-    projection = np.dot(source_mono, vocal_mono) / max(np.dot(vocal_mono, vocal_mono), 1e-12)
-    reference = source_mono - vocal_mono * projection
-    reference_rms = float(np.sqrt(np.mean(reference ** 2)))
-    instrumental_rms = float(np.sqrt(np.mean(instrumental ** 2)))
-    if reference_rms <= 0 or instrumental_rms <= 0:
-        return instrumental_path
-    reference_db = 20 * np.log10(reference_rms)
-    instrumental_db = 20 * np.log10(instrumental_rms)
-    gain_db = reference_db - instrumental_db
-    print(f"Source instrumental reference volume: {reference_db:+.2f} dBFS")
-    print(f"Separated instrumental volume: {instrumental_db:+.2f} dBFS")
-    print(f"Instrumental adjustment: {instrumental_db:+.2f} + ({reference_db:+.2f} - {instrumental_db:+.2f}) = {reference_db:+.2f} dBFS | gain={gain_db:+.2f} dB")
-    matched = 0.98 * np.tanh(instrumental * (10 ** (gain_db / 20)) / 0.98)
-    sf.write(instrumental_path, matched, instrumental_rate, subtype="PCM_16")
-    print(f"Separated instrumental volume after match: {20 * np.log10(max(np.sqrt(np.mean(matched ** 2)), 1e-12)):+.2f} dBFS")
-    return instrumental_path
+    source_mono, _, projected_vocal = mono_pair(source, vocal)
+    return apply_matched_gain(instrumental_path, instrumental, instrumental_rate, rms(source_mono - projected_vocal), rms(instrumental), "Source instrumental reference volume", "Separated instrumental volume", "Instrumental adjustment")
 
-def separate(input_path, model_path, output_dir, stem_name, retry_message, missing_message, log=print, cleanup_gpu=lambda: None):
+def write_residual(source_path, vocal_path, output_path):
+    source, sample_rate = sf.read(source_path, dtype="float32", always_2d=True)
+    vocal, _ = sf.read(vocal_path, dtype="float32", always_2d=True)
+    length = min(len(source), len(vocal))
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(output_path, source[:length] - vocal[:length], sample_rate, subtype="FLOAT")
+    return output_path
+
+def clear_wavs(output_dir):
     output_dir.mkdir(parents=True, exist_ok=True)
     for item in output_dir.glob("*.wav"):
         try:
             item.unlink()
         except Exception:
             pass
+
+def separate_roformer(input_path, output_dir, log=print, cleanup_gpu=lambda: None):
+    """Return the vocal path, or None when the caller should use the MDX models instead."""
+    if not roformer_available():
+        return None
+    clear_wavs(output_dir)
+    log(f"Loading {ROFORMER_MODEL.name}")
+    try:
+        result = create_roformer(output_dir, log).separate(str(input_path))
+        paths = [path if path.is_absolute() else output_dir / path for path in flatten_paths(result)]
+        vocal_path = pick_stem_path(paths, "Vocals")
+        if vocal_path:
+            return vocal_path
+        reason = "no vocal file was produced"
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+    cleanup_gpu()
+    if not UVR_VOCAL_MODEL.exists():
+        raise RuntimeError(f"Roformer separation failed: {reason}")
+    log(f"Roformer failed ({reason}); using {UVR_VOCAL_MODEL.name} instead.")
+    return None
+
+def separate(input_path, model_path, output_dir, stem_name, retry_message, missing_message, log=print, cleanup_gpu=lambda: None):
+    clear_wavs(output_dir)
     log(f"Loading {model_path.name}")
     separator = create_separator(output_dir, stem_name, log=log)
     try:
@@ -171,13 +203,19 @@ def ensure_source_stems(source_path, ffmpeg_path, inputs_dir, vocal_dir, inst_di
     validate()
     source_wav = Path(inputs_dir) / "source.wav"
     convert_media_to_wav(source_path, source_wav, ffmpeg_path=ffmpeg_path, channels=2, sample_rate=44100, label="source")
-    vocal_path = separate(source_wav, UVR_VOCAL_MODEL, vocal_dir, "Vocals", "UVR batch 2 memory error; retrying with batch 1...", f"{UVR_VOCAL_MODEL.name} did not produce Vocals.wav", log, cleanup_gpu)
+    roformer_vocal = separate_roformer(source_wav, vocal_dir, log, cleanup_gpu)
+    vocal_path = roformer_vocal or separate(source_wav, UVR_VOCAL_MODEL, vocal_dir, "Vocals", "UVR batch 2 memory error; retrying with batch 1...", f"{UVR_VOCAL_MODEL.name} did not produce Vocals.wav", log, cleanup_gpu)
     cleanup_gpu()
     background = has_background(source_wav, vocal_path)
     print(f"Source background detected: {'yes' if background else 'no'}")
-    vocal_path = match_source_volume(source_wav, vocal_path)
     instrumental_path = None
-    if background:
+    if roformer_vocal:
+        if background:
+            clear_wavs(inst_dir)
+            instrumental_path = write_residual(source_wav, vocal_path, inst_dir / "Instrumental.wav")
+    else:
+        vocal_path = match_source_volume(source_wav, vocal_path)
+    if background and not roformer_vocal:
         if not UVR_INSTRUMENT_MODEL.exists():
             raise RuntimeError(f"Missing instrument model: {UVR_INSTRUMENT_MODEL}")
         instrumental_path = separate(source_wav, UVR_INSTRUMENT_MODEL, inst_dir, "Instrumental", "UVR batch 2 memory error; retrying with batch 1...", f"{UVR_INSTRUMENT_MODEL.name} did not produce Instrumental.wav", log, cleanup_gpu)
@@ -187,7 +225,6 @@ def ensure_source_stems(source_path, ffmpeg_path, inputs_dir, vocal_dir, inst_di
     vocal_path = vocal_path.rename(vocal_path.with_name(f"{source_name}-Voc.wav"))
     if instrumental_path:
         instrumental_path = instrumental_path.rename(instrumental_path.with_name(f"{source_name}-Inst.wav"))
-    if instrumental_path:
         log(f"Instrumental: {instrumental_path}")
     else:
         log("Instrumental: not available (no instrument/BG detected)")
@@ -202,7 +239,7 @@ def run_target_uvr(target_path, ffmpeg_path, inputs_dir, target_vocal_dir, log=p
     validate()
     target_input = Path(inputs_dir) / "target.wav"
     convert_media_to_wav(target_path, target_input, ffmpeg_path=ffmpeg_path, channels=1, sample_rate=44100, label="target")
-    selected = separate(target_input, UVR_VOCAL_MODEL, target_vocal_dir, "Vocals", "UVR batch 2 memory error; retrying target with batch 1...", "Voc_FT did not produce a cleaned target vocal.", log, cleanup_gpu)
+    selected = separate_roformer(target_input, target_vocal_dir, log, cleanup_gpu) or separate(target_input, UVR_VOCAL_MODEL, target_vocal_dir, "Vocals", "UVR batch 2 memory error; retrying target with batch 1...", "Voc_FT did not produce a cleaned target vocal.", log, cleanup_gpu)
     log(f"Clean target vocal: {selected}")
     cleanup_gpu()
     return selected

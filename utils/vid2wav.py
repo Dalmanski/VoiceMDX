@@ -19,11 +19,6 @@ def find_ffmpeg(ffmpeg_path=None):
     return shutil.which("ffmpeg")
 
 
-def is_video_file(path):
-    suffix = Path(path).suffix.lower()
-    return suffix in VIDEO_EXTENSIONS
-
-
 def convert_media_to_wav(input_path, output_path, ffmpeg_path=None, channels=2, sample_rate=44100, label="input"):
     ffmpeg = find_ffmpeg(ffmpeg_path)
     if not ffmpeg:
@@ -44,12 +39,4 @@ def convert_media_to_wav(input_path, output_path, ffmpeg_path=None, channels=2, 
         raise RuntimeError(f"FFmpeg failed to convert {label} to WAV.")
 
     return output_path
-
-
-def extract_audio(input_path, output_path, ffmpeg_path=None, channels=1, sample_rate=44100, label="input"):
-    return convert_media_to_wav(input_path, output_path, ffmpeg_path=ffmpeg_path, channels=channels, sample_rate=sample_rate, label=label)
-
-
-def convert_video_to_wav(input_path, output_path, ffmpeg_path=None, channels=2, sample_rate=44100):
-    return convert_media_to_wav(input_path, output_path, ffmpeg_path=ffmpeg_path, channels=channels, sample_rate=sample_rate, label="video")
 

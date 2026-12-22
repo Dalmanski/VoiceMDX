@@ -5,19 +5,22 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
+import soundfile as sf
+
 from utils.vid2wav import convert_media_to_wav
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 SEED_VC_ROOT = BASE_DIR / "seed-vc"
 INFERENCE_SCRIPT = SEED_VC_ROOT / "inference.py"
 BIGVGAN_FILE = SEED_VC_ROOT / "modules" / "bigvgan" / "bigvgan.py"
-DIFFUSION_STEP_OPTIONS = {"Low": 25, "Recommended": 50, "High": 75, "Extreme": 100}
+DIFFUSION_STEP_OPTIONS = {"Low": 10, "Recommended": 25, "High": 50, "Extreme": 100}
 MIN_SEMITONE = -72
 MAX_SEMITONE = 72
 
 @dataclass(frozen=True)
 class SeedVCSettings:
-    steps: int = 50
+    steps: int = 25
     cfg: float = 0.80
     f0: bool = False
     auto_f0: bool = True
@@ -43,8 +46,28 @@ def prepare_source(source_path, inputs_dir, ffmpeg_path, log=print):
     log(f"Source vocal audio ready: {seed_source_wav}")
     return seed_source_wav
 
+def match_vocal_volume(converted_path, source_vocal_path, log=print):
+    """Give the converted vocal the same loudness the original singer had in the song."""
+    converted, sample_rate = sf.read(converted_path, dtype="float32", always_2d=True)
+    source, _ = sf.read(source_vocal_path, dtype="float32", always_2d=True)
+    converted_rms, source_rms = (float(np.sqrt(np.mean(data ** 2))) if data.size else 0.0 for data in (converted, source))
+    if converted_rms < 1e-5 or source_rms < 1e-5:
+        return converted_path
+    gain = source_rms / converted_rms
+    sf.write(converted_path, converted * gain, sample_rate, subtype="FLOAT")
+    log(f"Converted vocal volume matched to source: {20 * np.log10(gain):+.2f} dB")
+    return converted_path
+
+def prevent_clipping(path, ceiling=0.99, log=print):
+    data, sample_rate = sf.read(path, dtype="float32", always_2d=True)
+    peak = float(np.abs(data).max()) if data.size else 0.0
+    if peak > ceiling:
+        sf.write(path, data * (ceiling / peak), sample_rate, subtype="FLOAT")
+        log(f"Final mix lowered {20 * np.log10(ceiling / peak):.2f} dB to prevent clipping")
+    return path
+
 def get_config(steps_choice="Recommended", follow_pitch="Target Voice Pitch", mode="Vocalize", semitone=0):
-    steps = DIFFUSION_STEP_OPTIONS.get(steps_choice, 50)
+    steps = DIFFUSION_STEP_OPTIONS.get(steps_choice, 25)
     pitch = max(MIN_SEMITONE, min(MAX_SEMITONE, int(semitone)))
     return SeedVCSettings(steps=steps, f0=mode == "Vocalize", auto_f0=follow_pitch == "Target Voice Pitch", pitch=pitch)
 

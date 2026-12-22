@@ -5,7 +5,6 @@ import subprocess
 import threading
 import platform
 import os
-import shutil
 import tempfile
 import time
 import sys
@@ -14,6 +13,7 @@ from pathlib import Path
 from tkinter import filedialog
 from widgets.centwin import center_window
 from widgets.ctk_theme import configure_ctk_theme
+from utils.vid2wav import find_ffmpeg
 configure_ctk_theme()
 
 DEFAULT_LANGUAGE = "en-US"
@@ -167,7 +167,7 @@ class GridSelector:
         self.popup.resizable(False, True)
         popup_width = 1260 if self.compact else 900
         popup_height = SELECTOR_POPUP_HEIGHT
-        self.center_popup(popup_width, popup_height)
+        center_window(self.popup, width=popup_width, height=popup_height)
         self.popup.grid_columnconfigure(0, weight=1)
         title = ctk.CTkLabel(self.popup, text="Select", font=ctk.CTkFont(size=19, weight="bold"))
         title.grid(row=0, column=0, padx=18, pady=(16, 10), sticky="w")
@@ -196,9 +196,6 @@ class GridSelector:
         self.configure_columns()
         self.render_items()
         self.popup.after_idle(self.refresh_scroll_region)
-
-    def center_popup(self, width, height):
-        center_window(self.popup, width=width, height=height)
 
     def refresh_scroll_region(self):
         if self.scroll_frame is None or not self.scroll_frame.winfo_exists():
@@ -275,10 +272,13 @@ class GridSelector:
         self.bind_card_hover(card, name_label, category_label, personality_label)
         return card
 
+    def show_no_matches(self):
+        empty_label = ctk.CTkLabel(self.scroll_frame, text="No matches found.", text_color="gray")
+        empty_label.grid(row=0, column=0, columnspan=self.columns, padx=10, pady=20)
+
     def render_standard_grid(self, items):
         if not items:
-            empty_label = ctk.CTkLabel(self.scroll_frame, text="No matches found.", text_color="gray")
-            empty_label.grid(row=0, column=0, columnspan=self.columns, padx=10, pady=20)
+            self.show_no_matches()
             return
         for index, item in enumerate(items):
             row = index // self.columns
@@ -304,12 +304,10 @@ class GridSelector:
                 button.grid(row=row, column=column, padx=5, pady=5, sticky="ew")
             current_row += (len(group_items) + self.columns - 1) // self.columns
         if not found_group:
-            empty_label = ctk.CTkLabel(self.scroll_frame, text="No matches found.", text_color="gray")
-            empty_label.grid(row=0, column=0, columnspan=self.columns, padx=10, pady=20)
+            self.show_no_matches()
 
     def select(self, value):
-        self.value = value
-        self.button.configure(text=self._label_for(value))
+        self.set(value)
         if self.command:
             self.command(value)
         if self.popup is not None and self.popup.winfo_exists():
@@ -336,17 +334,11 @@ class EdgeTTS:
             print(f"Microsoft Edge Neural voice catalog unavailable: {self.last_error}")
             return False
 
-    def reload_voices(self):
-        return self.load_voices()
-
     def get_languages(self):
         return sorted({voice["Locale"] for voice in self.voices})
 
     def get_language_name(self, language):
         return next((v["LocaleName"] for v in self.get_voices_for_language(language) if v.get("LocaleName")), language)
-
-    def get_language_items(self):
-        return [{"value": language, "display": self.get_language_name(language), "gender": "Unknown"} for language in self.get_languages()]
 
     def get_voices_for_language(self, language):
         return [voice for voice in self.voices if voice["Locale"].lower() == language.lower()]
@@ -390,9 +382,6 @@ class WindowsSAPI:
     def get_language_name(self, language):
         return next((v["language_name"] for v in self.get_voices_for_language(language) if v.get("language_name")), language)
 
-    def get_language_items(self):
-        return [{"value": language, "display": self.get_language_name(language), "gender": "Unknown"} for language in self.get_languages()]
-
     def get_voices_for_language(self, language):
         return [voice for voice in self.voices if voice["language"].lower() == language.lower()]
 
@@ -434,12 +423,11 @@ class TTSApp(ctk.CTk):
         self.engine = DEFAULT_ENGINE
         self.is_speaking_now = False
         self.placeholder_active = True
-        self.edge_process = None
         self.playback_token = 0
         self.title("VoiceMDX TTS Editor")
         self.geometry("900x700")
         self.resizable(False, False)
-        self.center_window()
+        center_window(self, width=900, height=700)
         self.initialize_audio()
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
@@ -470,9 +458,6 @@ class TTSApp(ctk.CTk):
                 pygame.mixer.init()
         except Exception:
             pass
-
-    def center_window(self):
-        center_window(self, width=900, height=700)
 
     def create_ui(self):
         title_frame = ctk.CTkFrame(self, fg_color="transparent", border_width=0)
@@ -620,7 +605,7 @@ class TTSApp(ctk.CTk):
                 return
             self.status_label.configure(text="Connecting to Microsoft Edge Neural...")
             self.update_idletasks()
-            if not self.edge_tts.reload_voices():
+            if not self.edge_tts.load_voices():
                 self.engine_combo.set("Windows SAPI")
                 self.use_sapi_engine("Microsoft Edge Neural unavailable • Using Windows SAPI")
                 return
@@ -706,6 +691,21 @@ class TTSApp(ctk.CTk):
     def get_voice(self):
         return self.voice_selector.get()
 
+    def get_settings(self):
+        voice = self.get_voice()
+        if not voice:
+            self.status_label.configure(text=f"No voice available for {self.language_selector.get()}.")
+            return None
+        return self.get_text(), voice, int(self.rate_slider.get()), int(self.pitch_slider.get())
+
+    def edge_to_wav(self, settings, output_path, temp_mp3, ffmpeg_args):
+        self.edge_tts.save_mp3(*settings, str(temp_mp3))
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            raise RuntimeError("FFmpeg is required for WAV export. Install FFmpeg and add it to PATH.")
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([ffmpeg, "-y", "-i", str(temp_mp3), *ffmpeg_args, str(output_path)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def toggle_speech(self):
         if self.is_speaking_now:
             self.stop_speech()
@@ -713,14 +713,10 @@ class TTSApp(ctk.CTk):
             self.start_speech()
 
     def start_speech(self):
-        text = self.get_text()
-        language = self.language_selector.get()
-        voice = self.get_voice()
-        rate = int(self.rate_slider.get())
-        pitch = int(self.pitch_slider.get())
-        if not voice:
-            self.status_label.configure(text=f"No voice available for {language}.")
+        settings = self.get_settings()
+        if settings is None:
             return
+        text, voice, rate, pitch = settings
         self.is_speaking_now = True
         self.playback_token += 1
         current_token = self.playback_token
@@ -782,13 +778,8 @@ class TTSApp(ctk.CTk):
     def apply_on_source(self):
         if self.is_speaking_now:
             self.stop_speech()
-        text = self.get_text()
-        language = self.language_selector.get()
-        voice = self.get_voice()
-        rate = int(self.rate_slider.get())
-        pitch = int(self.pitch_slider.get())
-        if not voice:
-            self.status_label.configure(text=f"No voice available for {language}.")
+        settings = self.get_settings()
+        if settings is None:
             return
         if self.engine != "Microsoft Edge Neural":
             self.status_label.configure(text="Apply on Source requires Microsoft Edge Neural.")
@@ -802,24 +793,16 @@ class TTSApp(ctk.CTk):
         def worker():
             temp_mp3 = Path(tempfile.gettempdir()) / f"voicemdx_apply_{os.getpid()}_{int(time.time() * 1000)}.mp3"
             try:
-                self.edge_tts.save_mp3(text, voice, rate, pitch, str(temp_mp3))
-                ffmpeg = shutil.which("ffmpeg")
-                if not ffmpeg:
-                    raise RuntimeError("FFmpeg is required for WAV export. Install FFmpeg and add it to PATH.")
-                self.apply_on_source_path.parent.mkdir(parents=True, exist_ok=True)
-                subprocess.run([ffmpeg, "-y", "-i", str(temp_mp3), "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le", str(self.apply_on_source_path)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                try:
-                    temp_mp3.unlink()
-                except Exception:
-                    pass
+                self.edge_to_wav(settings, self.apply_on_source_path, temp_mp3, ["-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le"])
                 self.after(0, self.apply_on_source_finished)
             except Exception as error:
+                error_message = str(error)
+                self.after(0, lambda error_message=error_message: self.apply_on_source_error(error_message))
+            finally:
                 try:
                     temp_mp3.unlink()
                 except Exception:
                     pass
-                error_message = str(error)
-                self.after(0, lambda error_message=error_message: self.apply_on_source_error(error_message))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -832,13 +815,8 @@ class TTSApp(ctk.CTk):
         self.status_label.configure(text=f"Apply Error: {error}")
 
     def save_wav(self):
-        text = self.get_text()
-        language = self.language_selector.get()
-        voice = self.get_voice()
-        rate = int(self.rate_slider.get())
-        pitch = int(self.pitch_slider.get())
-        if not voice:
-            self.status_label.configure(text=f"No voice available for {language}.")
+        settings = self.get_settings()
+        if settings is None:
             return
         output_path = filedialog.asksaveasfilename(title="Save Voice as WAV", defaultextension=".wav", filetypes=[("WAV audio", "*.wav")])
         if not output_path:
@@ -850,11 +828,7 @@ class TTSApp(ctk.CTk):
                 if self.engine != "Microsoft Edge Neural":
                     raise RuntimeError("WAV export is currently supported through Microsoft Edge Neural.")
                 temp_mp3 = Path(tempfile.gettempdir()) / "voicemdx_export.mp3"
-                self.edge_tts.save_mp3(text, voice, rate, pitch, str(temp_mp3))
-                ffmpeg = shutil.which("ffmpeg")
-                if not ffmpeg:
-                    raise RuntimeError("FFmpeg is required for WAV export. Install FFmpeg and add it to PATH.")
-                subprocess.run(["ffmpeg", "-y", "-i", str(temp_mp3), str(output_path)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.edge_to_wav(settings, output_path, temp_mp3, [])
                 try:
                     temp_mp3.unlink()
                 except Exception:
@@ -881,11 +855,6 @@ class TTSApp(ctk.CTk):
             pygame.mixer.quit()
         except Exception:
             pass
-        if self.edge_process is not None:
-            try:
-                self.edge_process.terminate()
-            except Exception:
-                pass
         self.destroy()
 
 if __name__ == "__main__":

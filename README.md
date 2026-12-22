@@ -6,11 +6,17 @@
 
 ```text
 VoiceMDX/
-├── app.py
+├── app.py              # main window
+├── mic_record.py       # microphone recorder (opened from app.py)
+├── tts_editor.py       # text-to-speech editor (opened from app.py)
 ├── ffmpeg.exe
+├── utils/              # offline, uvr_mdx, seed_vc, ideal_voice, vid2wav, userprofile
+├── widgets/            # console, theme, spectrum, lyrics, centwin
 ├── themes/
 │   └── default.json
 ├── UVR_MODELS/
+│   ├── vocals_mel_band_roformer.ckpt
+│   ├── vocals_mel_band_roformer.yaml
 │   ├── UVR-MDX-NET-Inst_HQ_4.onnx
 │   └── UVR-MDX-NET-Voc_FT.onnx
 └── seed-vc/
@@ -111,6 +117,17 @@ Create:
 ```text
 UVR_MODELS/
 ```
+
+### Main model: MelBand Roformer (recommended)
+
+The most accurate separator for a 4 GB GPU (about 2.2 GB VRAM). It produces both the vocal and the instrumental.
+This downloads `vocals_mel_band_roformer.ckpt` (913 MB) and its `.yaml` into `UVR_MODELS`:
+
+```powershell
+py -c "from audio_separator.separator import Separator; Separator(model_file_dir='UVR_MODELS').download_model_files('vocals_mel_band_roformer.ckpt')"
+```
+
+The two models below are the fallback, used when the Roformer is missing or fails.
 
 ### Instrument model
 
@@ -225,6 +242,8 @@ Make sure these exist:
 ```text
 ffmpeg.exe
 seed-vc/inference.py
+UVR_MODELS/vocals_mel_band_roformer.ckpt
+UVR_MODELS/vocals_mel_band_roformer.yaml
 UVR_MODELS/UVR-MDX-NET-Inst_HQ_4.onnx
 UVR_MODELS/UVR-MDX-NET-Voc_FT.onnx
 themes/default.json
